@@ -65,14 +65,14 @@ async def main(action: str, argument: str | None) -> None:
                     session.add(job(f"t{index}a", index, "hold"))
                     session.add(job(f"t{index}b", index, "hold"))
                 session.add(job("t0third", 0, "finish"))
-                ninth = job("t4ninth", 4, "finish")
-                ninth.next_attempt_at = datetime.now(UTC) + timedelta(hours=1)
-                session.add(ninth)
+                ninth_job = job("t4ninth", 4, "finish")
+                ninth_job.next_attempt_at = datetime.now(UTC) + timedelta(hours=1)
+                session.add(ninth_job)
         elif action == "enable-ninth":
             async with factory.begin() as session:
-                ninth = await session.get(CrawlerJob, job_id("t4ninth"), with_for_update=True)
-                assert ninth is not None
-                ninth.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+                ninth_row = await session.get(CrawlerJob, job_id("t4ninth"), with_for_update=True)
+                assert ninth_row is not None
+                ninth_row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
         elif action == "seed-cap-probe":
             async with factory.begin() as session:
                 if await session.get(CrawlerJob, job_id("t4cap")) is None:
@@ -84,6 +84,19 @@ async def main(action: str, argument: str | None) -> None:
                         identity = f"r{index}{part}"
                         if await session.get(CrawlerJob, job_id(identity)) is None:
                             session.add(job(identity, index, "hold"))
+        elif action == "seed-fault":
+            if argument not in {"term", "kill", "pg"}:
+                raise ValueError("fault must be term, kill or pg")
+            index = {"term": 0, "kill": 1, "pg": 2}[argument]
+            async with factory.begin() as session:
+                if await session.get(CrawlerJob, job_id(f"f{argument}")) is None:
+                    session.add(job(f"f{argument}", index, "hold"))
+        elif action == "seed-cpu":
+            async with factory.begin() as session:
+                for number in range(2):
+                    identity = f"fcpu{number}"
+                    if await session.get(CrawlerJob, job_id(identity)) is None:
+                        session.add(job(identity, 3, "cpu"))
         elif action == "seed-cycle":
             if argument is None or not argument.isdecimal() or not 0 <= int(argument) < 10:
                 raise ValueError("cycle must be 0..9")
@@ -91,12 +104,17 @@ async def main(action: str, argument: str | None) -> None:
             async with factory.begin() as session:
                 for number in range(10):
                     identity = f"c{cycle}-{number}"
-                    session.add(job(identity, number % 5, "crash" if number % 5 == 0 else "finish"))
+                    if await session.get(CrawlerJob, job_id(identity)) is None:
+                        session.add(job(
+                            identity, number % 5,
+                            "crash" if number % 5 == 0 else "finish",
+                        ))
         elif action == "cancel":
-            if argument is None or argument not in {f"t{i}{part}" for i in range(4)
-                                                     for part in ("a", "b")}:
+            permitted = {f"t{i}{part}": i for i in range(4) for part in ("a", "b")}
+            permitted.update({f"fcpu{number}": 3 for number in range(2)})
+            if argument is None or argument not in permitted:
                 raise ValueError("invalid hold job")
-            index = int(argument[1])
+            index = permitted[argument]
             async with factory() as session:
                 user = await session.get(User, USERS[index])
                 tenant = await session.get(Tenant, TENANTS[index])
@@ -125,7 +143,7 @@ async def main(action: str, argument: str | None) -> None:
             print(json.dumps({"expired": len(rows)}))
         elif action in {
             "stats", "assert-eight", "assert-complete", "assert-repeat-eight",
-            "assert-repeat-complete",
+            "assert-repeat-complete", "assert-campaign", "fault-stats",
         }:
             async with factory() as session:
                 rows = (await session.scalars(select(CrawlerJob).where(
@@ -137,6 +155,7 @@ async def main(action: str, argument: str | None) -> None:
                 sources = await session.scalar(select(func.count()).select_from(SourceRecord).where(
                     SourceRecord.tenant_id.in_(TENANTS)
                 ))
+                assert sources is not None
                 connections = await session.scalar(text("SELECT count(*) FROM pg_stat_activity"))
                 worker_connections = (await session.execute(text(
                     "SELECT state, count(*) FROM pg_stat_activity "
@@ -167,6 +186,40 @@ async def main(action: str, argument: str | None) -> None:
             elif action == "assert-complete":
                 assert len(rows) == len(attempts) == sources == 10
                 assert all(row.status == CrawlerJobStatus.COMPLETED for row in rows)
+            elif action == "assert-campaign":
+                campaign_ids = {job_id(f"c{cycle}-{number}")
+                                for cycle in range(10) for number in range(10)}
+                campaign_rows = [row for row in rows if row.id in campaign_ids]
+                campaign_attempts = [entry for entry in attempts
+                                     if entry.job_id in campaign_ids]
+                assert len(campaign_rows) == len(campaign_attempts) == 100
+                assert sum(row.status == CrawlerJobStatus.COMPLETED
+                           and row.result is not None for row in campaign_rows) == 80
+                assert sum(row.status == CrawlerJobStatus.FAILED
+                           and row.result is None for row in campaign_rows) == 20
+                assert {entry.outcome for entry in campaign_attempts} == {"completed", "failed"}
+                assert sources == 91
+            if action == "fault-stats":
+                print(json.dumps({identity: {
+                    "status": next((row.status.value for row in rows
+                                    if row.id == job_id(identity)), None),
+                    "attempts": [
+                        {"generation": entry.generation, "outcome": entry.outcome}
+                        for entry in attempts if entry.job_id == job_id(identity)
+                    ],
+                } for identity in ("fterm", "fkill", "fpg", "fcpu0", "fcpu1")}))
+                return
+            claim_ms = sorted(
+                (row.started_at - row.created_at).total_seconds() * 1000
+                for row in rows if row.started_at is not None
+            )
+            campaign_ids = {job_id(f"c{cycle}-{number}")
+                            for cycle in range(10) for number in range(10)}
+            campaign_claim_ms = sorted(
+                (row.started_at - row.created_at).total_seconds() * 1000
+                for row in rows if row.started_at is not None
+                and row.id in campaign_ids
+            )
             print(json.dumps({
                 "counts": counts, "valid_active": len(active),
                 "active_by_tenant": [sum(row.tenant_id == tenant for row in active)
@@ -175,6 +228,19 @@ async def main(action: str, argument: str | None) -> None:
                     (entry.job_id, entry.generation) for entry in attempts
                 }) == len(attempts),
                 "sources": sources, "connections_total": connections,
+                "claim_latency_ms_max": round(claim_ms[-1], 1) if claim_ms else None,
+                "claim_latency_ms_p50": round(claim_ms[len(claim_ms) // 2], 1)
+                if claim_ms else None,
+                "campaign_claim_latency_ms_max": round(campaign_claim_ms[-1], 1)
+                if campaign_claim_ms else None,
+                "campaign_claim_latency_ms_p50": round(
+                    campaign_claim_ms[len(campaign_claim_ms) // 2], 1,
+                ) if campaign_claim_ms else None,
+                "heartbeat_renewals": sum(entry.renewal_count for entry in attempts),
+                "attempt_outcomes": {
+                    str(outcome): sum(entry.outcome == outcome for entry in attempts)
+                    for outcome in {entry.outcome for entry in attempts}
+                },
                 "worker_connections": {str(state): count for state, count in worker_connections},
                 "jobs": {identity: next((row.status.value for row in rows
                                          if row.id == job_id(identity)), None)
