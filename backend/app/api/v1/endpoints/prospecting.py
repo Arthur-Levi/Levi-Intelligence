@@ -13,6 +13,7 @@ from app.api.dependencies import TenantContext, require_permission
 from app.core.config import get_settings
 from app.crawler_jobs.contracts import build_crawler_job
 from app.crawler_jobs.events import emit
+from app.crawler_jobs.process_executor import request_fits
 from app.db import get_db_session
 from app.models.prospecting import (
     Company,
@@ -382,6 +383,8 @@ async def create_company_enrichment_job(
                 detail="Idempotency-Key was already used with a different request",
             )
         return CrawlerJobResponse.model_validate(existing)
+    if not request_fits(job.website_url):
+        raise HTTPException(status_code=422, detail="Company website exceeds crawler request limit")
     queued_global = await session.scalar(
         select(func.count())
         .select_from(CrawlerJob)

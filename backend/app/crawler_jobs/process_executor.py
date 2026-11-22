@@ -20,6 +20,17 @@ MAX_OUTPUT_BYTES = 8192
 PROTOCOL_VERSION = 1
 
 
+def encode_request(attempt_id: UUID, url: str) -> bytes:
+    """Encode the exact v1 request, including its terminating newline."""
+    request = {"version": PROTOCOL_VERSION, "attempt_id": str(attempt_id), "url": url}
+    return (json.dumps(request, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def request_fits(url: str) -> bool:
+    """UUIDs have a fixed wire width, so any attempt ID gives the same size."""
+    return len(encode_request(UUID(int=0), url)) <= MAX_INPUT_BYTES
+
+
 class AttemptTimedOut(TimeoutError):
     """The parent's absolute attempt deadline expired."""
 
@@ -144,12 +155,7 @@ class ProcessCrawler:
             process.stdout.close()
 
     async def __call__(self, url: str) -> dict[str, object]:
-        request = {
-            "version": PROTOCOL_VERSION,
-            "attempt_id": str(self.attempt_id),
-            "url": url,
-        }
-        payload = (json.dumps(request, separators=(",", ":")) + "\n").encode()
+        payload = encode_request(self.attempt_id, url)
         if len(payload) > MAX_INPUT_BYTES:
             raise ValueError("child request exceeds input limit")
         self._remaining()

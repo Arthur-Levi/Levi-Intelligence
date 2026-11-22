@@ -3,17 +3,22 @@
 import asyncio
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
+from app.crawler_jobs.contracts import CrawlerJobResult
 from app.crawler_jobs.process_executor import (
     MAX_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
     AttemptTimedOut,
     InvalidResponseError,
     ProcessCrawler,
+    encode_request,
+    request_fits,
 )
 
 FIXTURE = Path(__file__).with_name("crawler_process_fixture.py")
@@ -27,9 +32,19 @@ def child(seconds: float = 2) -> ProcessCrawler:
 
 
 def wire_request(process: ProcessCrawler, url: str) -> bytes:
-    return (json.dumps({
-        "version": 1, "attempt_id": str(process.attempt_id), "url": url,
-    }, separators=(",", ":")) + "\n").encode()
+    return encode_request(process.attempt_id, url)
+
+
+def test_result_model_fits_exact_response_envelope() -> None:
+    base = {"status": "verified", "status_code": 200,
+            "checked_at": datetime(2026, 1, 1, tzinfo=UTC)}
+    result = CrawlerJobResult.model_validate({**base, "emails": ["é" * 1000]})
+    wire = (json.dumps({"version": 1, "attempt_id": str(uuid4()), "kind": "result",
+                        "result": result.model_dump(mode="json")},
+                       separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    assert len(wire) <= MAX_OUTPUT_BYTES
+    with pytest.raises(ValidationError, match="response limit"):
+        CrawlerJobResult.model_validate({**base, "emails": ["é" * 5000]})
 
 
 @pytest.mark.asyncio
@@ -37,7 +52,16 @@ async def test_request_limit_and_unicode_expansion_fail_closed() -> None:
     process = child()
     prefix = "https://example.test/"
     # An admitted 500-character URL can expand beyond the fixed wire cap.
-    expanded = prefix + "é" * (500 - len(prefix))
+    expanded = prefix + "é" * (450 - len(prefix))
+    assert len(expanded) == 450 and request_fits(expanded)
+    assert b"\\u00e9" not in wire_request(process, expanded)
+    assert json.loads(wire_request(process, expanded))["url"] == expanded
+    assert json.loads(wire_request(process, expanded))["attempt_id"] == str(process.attempt_id)
+    assert json.loads(wire_request(process, expanded))["version"] == 1
+    assert (await process(expanded))["status"] == "verified"
+
+    process = child()
+    expanded = prefix + "😀" * (500 - len(prefix))
     assert len(expanded) == 500 and len(wire_request(process, expanded)) > MAX_INPUT_BYTES
     with pytest.raises(ValueError, match="input limit"):
         await process(expanded)
@@ -45,10 +69,16 @@ async def test_request_limit_and_unicode_expansion_fail_closed() -> None:
 
     # Find the largest Unicode path that fits, then verify the next character is rejected.
     count = 0
-    while len(wire_request(process, prefix + "é" * (count + 1))) <= MAX_INPUT_BYTES:
+    while len(wire_request(process, prefix + "😀" * (count + 1))) <= MAX_INPUT_BYTES:
         count += 1
-    assert len(wire_request(process, prefix + "é" * count)) <= MAX_INPUT_BYTES
-    assert len(wire_request(process, prefix + "é" * (count + 1))) > MAX_INPUT_BYTES
+    assert len(wire_request(process, prefix + "😀" * count)) <= MAX_INPUT_BYTES
+    assert len(wire_request(process, prefix + "😀" * (count + 1))) > MAX_INPUT_BYTES
+    assert request_fits(prefix + "😀" * count)
+    assert not request_fits(prefix + "😀" * (count + 1))
+
+    escaped = prefix + '"\\' * 239
+    assert len(escaped) <= 500 and not request_fits(escaped)
+    assert request_fits(prefix + "a" * (500 - len(prefix)))
 
 
 @pytest.mark.asyncio
@@ -58,6 +88,14 @@ async def test_exact_response_limit_and_one_byte_over() -> None:
     assert len(result["emails"][0]) > 7900
     with pytest.raises(InvalidResponseError, match="output limit"):
         await asyncio.wait_for(child()("https://example.test/wire-over-limit"), 3)
+
+
+@pytest.mark.asyncio
+async def test_unicode_response_expansion_is_bounded() -> None:
+    result = await asyncio.wait_for(child()("https://example.test/unicode-result"), 3)
+    assert result["emails"] == ["é" * 1000]
+    with pytest.raises(InvalidResponseError, match="output limit"):
+        await asyncio.wait_for(child()("https://example.test/unicode-over-limit"), 3)
 
 
 @pytest.mark.asyncio

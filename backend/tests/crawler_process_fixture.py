@@ -82,6 +82,10 @@ if mode in {"wire-limit", "wire-over-limit"}:
     response["result"]["emails"] = [""]
     base = len((json.dumps(response) + "\n").encode())
     response["result"]["emails"] = ["x" * (8192 - base + (mode == "wire-over-limit"))]
+if mode in {"unicode-result", "unicode-over-limit"}:
+    response["result"]["emails"] = [
+        "é" * (1000 if mode == "unicode-result" else 1500)
+    ]
 if mode == "extra":
     response["lease_token"] = str(uuid4())
 if mode == "unknown-code":

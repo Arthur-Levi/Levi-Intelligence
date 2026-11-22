@@ -52,7 +52,8 @@ def main() -> int:
             "version": PROTOCOL_VERSION, "attempt_id": attempt_id,
             "kind": "error", "code": "crawler_error",
         }
-    data = (json.dumps(response, separators=(",", ":")) + "\n").encode()
+    data = (json.dumps(response, separators=(",", ":"), ensure_ascii=False)
+            + "\n").encode("utf-8")
     if len(data) > 8192:
         return 2
     sys.stdout.buffer.write(data)

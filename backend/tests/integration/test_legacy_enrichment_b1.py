@@ -11,6 +11,7 @@ from test_postgres_crawler_lifecycle import add_jobs
 from test_postgres_crawler_lifecycle import world as shared_world  # noqa: F401
 
 from app.core.security import create_access_token
+from app.crawler_jobs.process_executor import request_fits
 from app.db import get_db_session
 from app.intelligence.crawler.http_transport import SecureHTTPTransport
 from app.main import app
@@ -19,6 +20,34 @@ from app.models.prospecting import Company, CrawlerJob, CrawlerJobStatus, Source
 from app.services import company_enrichment
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+async def test_ipc_admission_preserves_idempotency_and_tenant_errors(shared_world):  # noqa: F811
+    factory, tenants, users, companies = shared_world
+    route = f"/api/v1/companies/{companies[0]}/enrich/jobs"
+    key = "b5-ipc-existing"
+    async with api_client(factory) as client:
+        first = await client.post(route, headers=headers(users[0], tenants[0], key))
+        assert first.status_code == 202
+    oversized = "https://example.test/" + "😀" * 300
+    assert len(oversized) <= 500 and not request_fits(oversized)
+    async with factory.begin() as session:
+        company = await session.get(Company, companies[0])
+        assert company is not None
+        company.website_url = oversized
+    async with api_client(factory) as client:
+        assert (await client.post(route, headers=headers(users[1], tenants[1],
+                                                        "b5-ipc-other"))).status_code == 404
+        conflict = await client.post(route, headers=headers(users[0], tenants[0], key))
+        assert conflict.status_code == 409
+        rejected = await client.post(route, headers=headers(users[0], tenants[0],
+                                                           "b5-ipc-new"))
+        assert rejected.status_code == 422
+    async with factory() as session:
+        jobs = (await session.scalars(select(CrawlerJob).where(
+            CrawlerJob.tenant_id == tenants[0]))).all()
+        assert len(jobs) == 1 and str(jobs[0].id) == first.json()["id"]
 
 
 @asynccontextmanager

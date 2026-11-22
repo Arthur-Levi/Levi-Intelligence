@@ -4,7 +4,7 @@ from hashlib import sha256
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 from app.models.prospecting import CrawlerJob
 
@@ -32,6 +32,20 @@ class CrawlerJobResult(BaseModel):
     checked_at: datetime
     emails: list[str] = Field(default_factory=list, max_length=10)
     phones: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def fits_ipc_response(self) -> "CrawlerJobResult":
+        # The UUID width is fixed. Keep every model-valid result serializable
+        # within the v1 response cap, including JSON escaping and UTF-8 bytes.
+        envelope = {
+            "version": 1, "attempt_id": str(UUID(int=0)), "kind": "result",
+            "result": self.model_dump(mode="json"),
+        }
+        wire = (json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
+                + "\n").encode("utf-8")
+        if len(wire) > 8192:
+            raise ValueError("crawler result exceeds IPC response limit")
+        return self
 
 
 class CrawlerJobView(BaseModel):
