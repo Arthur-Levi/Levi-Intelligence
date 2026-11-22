@@ -78,6 +78,10 @@ response = {
 if mode == "max-result":
     response["result"]["emails"] = [f"user{i}@example.test" for i in range(10)]
     response["result"]["phones"] = [f"+1555000{i:04d}" for i in range(10)]
+if mode in {"wire-limit", "wire-over-limit"}:
+    response["result"]["emails"] = [""]
+    base = len((json.dumps(response) + "\n").encode())
+    response["result"]["emails"] = ["x" * (8192 - base + (mode == "wire-over-limit"))]
 if mode == "extra":
     response["lease_token"] = str(uuid4())
 if mode == "unknown-code":
