@@ -5,12 +5,13 @@ import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
-from app.crawler_jobs.contracts import CrawlerJobResult
+from app.crawler_jobs.contracts import CrawlerJobResult, CrawlerJobView
 from app.crawler_jobs.process_executor import (
     MAX_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
@@ -45,6 +46,20 @@ def test_result_model_fits_exact_response_envelope() -> None:
     assert len(wire) <= MAX_OUTPUT_BYTES
     with pytest.raises(ValidationError, match="response limit"):
         CrawlerJobResult.model_validate({**base, "emails": ["é" * 5000]})
+
+
+def test_historical_stored_result_remains_readable() -> None:
+    old_result = {"status": "verified", "status_code": 200,
+                  "checked_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+                  "emails": ["x" * 8100], "phones": []}
+    with pytest.raises(ValidationError, match="response limit"):
+        CrawlerJobResult.model_validate(old_result)
+    row = SimpleNamespace(
+        id=uuid4(), company_id=uuid4(), status="completed", result=old_result,
+        failure_code=None, created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        started_at=None, finished_at=None,
+    )
+    assert CrawlerJobView.model_validate(row).result.emails == old_result["emails"]
 
 
 @pytest.mark.asyncio

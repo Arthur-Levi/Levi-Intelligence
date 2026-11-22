@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -20,6 +21,27 @@ from app.models.prospecting import Company, CrawlerJob, CrawlerJobStatus, Source
 from app.services import company_enrichment
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+async def test_historical_result_can_be_polled_after_ipc_cap_change(shared_world):  # noqa: F811
+    factory, tenants, users, companies = shared_world
+    (job_id,) = await add_jobs(factory, tenants[0], users[0], companies[0])
+    historical_email = "x" * 8100
+    async with factory.begin() as session:
+        row = await session.get(CrawlerJob, job_id)
+        assert row is not None
+        row.status = CrawlerJobStatus.COMPLETED
+        row.result = {"status": "verified", "status_code": 200,
+                      "checked_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+                      "emails": [historical_email], "phones": []}
+    async with api_client(factory) as client:
+        response = await client.get(
+            f"/api/v1/crawler-jobs/{job_id}",
+            headers=headers(users[0], tenants[0], "b5-history"),
+        )
+    assert response.status_code == 200
+    assert response.json()["result"]["emails"] == [historical_email]
 
 
 @pytest.mark.asyncio

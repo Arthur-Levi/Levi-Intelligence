@@ -24,7 +24,7 @@ class CrawlerJobInput(BaseModel):
     worker_id: UUID | None = None
 
 
-class CrawlerJobResult(BaseModel):
+class CrawlerJobStoredResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     status: Literal["verified", "reachable_non_html", "http_error"]
@@ -32,6 +32,10 @@ class CrawlerJobResult(BaseModel):
     checked_at: datetime
     emails: list[str] = Field(default_factory=list, max_length=10)
     phones: list[str] = Field(default_factory=list, max_length=10)
+
+
+class CrawlerJobResult(CrawlerJobStoredResult):
+    """New child result; historical stored results retain their read contract."""
 
     @model_validator(mode="after")
     def fits_ipc_response(self) -> "CrawlerJobResult":
@@ -54,7 +58,7 @@ class CrawlerJobView(BaseModel):
     id: UUID
     company_id: UUID
     status: str
-    result: CrawlerJobResult | None = None
+    result: CrawlerJobStoredResult | None = None
     failure_code: str | None = None
     created_at: datetime
     started_at: datetime | None = None
